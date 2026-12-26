@@ -1,40 +1,62 @@
-# SPDX-FileCopyrightText: © 2024 Tiny Tapeout
-# SPDX-License-Identifier: Apache-2.0
-
 import cocotb
 from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles
-
+from cocotb.triggers import ClockCycles, RisingEdge, ReadOnly
 
 @cocotb.test()
-async def test_project(dut):
-    dut._log.info("Start")
+async def test_counter_comprehensive(dut):
+    dut._log.info("Start comprehensive counter test")
 
-    # Set the clock period to 10 us (100 KHz)
+    # 10 us period (100 kHz) clock
     clock = Clock(dut.clk, 10, unit="us")
     cocotb.start_soon(clock.start())
 
-    # Reset
-    dut._log.info("Reset")
+    # 1. Reset & Bidirectional Pin Check
     dut.ena.value = 1
     dut.ui_in.value = 0
     dut.uio_in.value = 0
     dut.rst_n.value = 0
-    await ClockCycles(dut.clk, 10)
+    await ClockCycles(dut.clk, 3)
+    await ReadOnly()  # Counter just reset to 0 on this 3rd rising edge
+
+    assert int(dut.uo_out.value) == 0, f"Reset failed: got {int(dut.uo_out.value)}"
+    assert int(dut.uio_oe.value) == 0, f"uio_oe must be 0 (all inputs), got {int(dut.uio_oe.value)}"
+
+    # Release reset on the next rising edge (counter will increment to 1 on the edge AFTER that)
+    await RisingEdge(dut.clk)
     dut.rst_n.value = 1
 
-    dut._log.info("Test project behavior")
+    # 2. Continuous Counting (verify 1 -> 2 -> 3)
+    for expected in range(1, 4):
+        await RisingEdge(dut.clk)
+        await ReadOnly()
+        assert int(dut.uo_out.value) == expected, f"Count mismatch: expected {expected}, got {int(dut.uo_out.value)}"
 
-    # Set the input values you want to test
-    dut.ui_in.value = 20
-    dut.uio_in.value = 30
+    # 3. Parallel Load Priority Test
+    await RisingEdge(dut.clk)
+    dut.ui_in.value = 253
+    dut.uio_in.value = 1  # Assert load (uio_in[0] = 1)
+    await RisingEdge(dut.clk)
+    dut.uio_in.value = 0  # De-assert load immediately after clock edge
+    await ReadOnly()
+    assert int(dut.uo_out.value) == 253, f"Load failed: expected 253, got {int(dut.uo_out.value)}"
 
-    # Wait for one clock cycle to see the output values
-    await ClockCycles(dut.clk, 1)
+    # 4. 8-Bit Rollover / Overflow Test (253 -> 254 -> 255 -> 0 -> 1)
+    for expected in (254, 255, 0, 1):
+        await RisingEdge(dut.clk)
+        await ReadOnly()
+        assert int(dut.uo_out.value) == expected, f"Rollover mismatch: expected {expected}, got {int(dut.uo_out.value)}"
 
-    # The following assersion is just an example of how to check the output values.
-    # Change it to match the actual expected output of your module:
-    assert dut.uo_out.value == 50
+    # 5. Reset Priority Over Load (both rst_n=0 and load=1 active simultaneously)
+    await RisingEdge(dut.clk)
+    dut.ui_in.value = 99
+    dut.uio_in.value = 1  # load = 1
+    dut.rst_n.value = 0   # rst_n = 0 (must win over load)
+    await RisingEdge(dut.clk)
+    await ReadOnly()
+    assert int(dut.uo_out.value) == 0, f"Reset priority failed: expected 0, got {int(dut.uo_out.value)}"
 
-    # Keep testing the module by changing the input values, waiting for
-    # one or more clock cycles, and asserting the expected output values.
+    # Clean up (advance out of ReadOnly phase first)
+    await RisingEdge(dut.clk)
+    dut.rst_n.value = 1
+    dut.uio_in.value = 0
+    await RisingEdge(dut.clk)
